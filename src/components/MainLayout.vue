@@ -16,17 +16,26 @@ const { page, setPage } = appState;
       <div class="container mx-auto px-4 py-4 flex items-center justify-between">
         <div class="flex items-center space-x-2">
           <img src="/logo.svg" alt="Logo" class="h-8 w-8" />
-          <h2 class="text-xl font-bold text-gray-900 dark:text-white"></h2>
+          <h2 class="text-xl font-bold text-gray-900 dark:text-white">oharidc</h2>
         </div>
         <nav>
           <ul class="flex space-x-6">
             <li>
               <a href="#" 
                 class="text-gray-700 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400"
-                :class="{ 'text-indigo-600 dark:text-indigo-400': page === Pages.HOME }"
+                :class="{ 'text-indigo-600 dark:text-indigo-400 font-semibold': page === Pages.AUTO_QUEST }"
+                @click.prevent="setPage(Pages.AUTO_QUEST)"
+              >
+                Auto Quest
+              </a>
+            </li>
+            <li>
+              <a href="#" 
+                class="text-gray-700 dark:text-gray-300 hover:text-indigo-600 dark:hover:text-indigo-400"
+                :class="{ 'text-indigo-600 dark:text-indigo-400 font-semibold': page === Pages.HOME }"
                 @click.prevent="setPage(Pages.HOME)"
               >
-                Home
+                Manual
               </a>
             </li> 
             <li>

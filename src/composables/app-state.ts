@@ -2,6 +2,7 @@ import { createGlobalState } from '@vueuse/core'
 import { computed, ComputedRef, Ref, ShallowRef, shallowRef } from 'vue'
 
 export const Pages = {
+    AUTO_QUEST: 'auto_quest',
     HOME: 'home',
     PLAYGROUND: 'playground',
 } as const
@@ -27,7 +28,7 @@ export interface UseGlobalStateReturn {
 export const useGlobalState = createGlobalState(
   () => {
     // state
-    const page = shallowRef<Pages>(Pages.HOME)
+    const page = shallowRef<Pages>(Pages.AUTO_QUEST)
 
     const logs = shallowRef<AppLogObject[]>([])
 
@@ -52,7 +53,10 @@ export const useGlobalState = createGlobalState(
         type = 'info';
       }
       const formattedLog = `${newLog}`;
-      logs.value.push({ type: type as 'info' | 'error' | 'warning' | 'debug', message: formattedLog, timestamp: new Date() });
+      logs.value = [
+        { type: type as 'info' | 'error' | 'warning' | 'debug', message: formattedLog, timestamp: new Date() },
+        ...logs.value,
+      ].slice(0, 200);
     }
 
     function clearLogs() {

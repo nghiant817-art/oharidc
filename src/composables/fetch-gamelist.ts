@@ -1,12 +1,11 @@
 import { Game } from '@/types/types';
-import { fetch, ClientOptions } from '@tauri-apps/plugin-http';
-import { tryOnMounted, useAsyncState } from '@vueuse/core';
+import { createGlobalState, useAsyncState } from '@vueuse/core';
 import { ref, watch } from 'vue';
 import { message } from '@tauri-apps/plugin-dialog'; 
 import { invoke } from '@tauri-apps/api/core';
 import { useGlobalState } from './app-state';
 
-export function useFetchGameList() {
+export const useFetchGameList = createGlobalState(() => {
     const { addLog } = useGlobalState();
     async function fetchGameListGHMirror() {
         addLog('Fetching game list from GitHub mirror...'); 
@@ -143,9 +142,11 @@ export function useFetchGameList() {
         }
     });
 
-    tryOnMounted(async () => {
-        await fetchGameList();
-    });
+    let initialized = false;
+    if (!initialized) {
+        initialized = true;
+        void fetchGameList();
+    }
 
 
     return {
@@ -163,4 +164,4 @@ export function useFetchGameList() {
         isLoadingBundled,
         allFetchDone
     }
-}
+})

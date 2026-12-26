@@ -6,14 +6,91 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::{path::BaseDirectory, AppHandle, Emitter, Listener, Manager};
 
+mod discord_quests;
+mod notifications;
 mod rpc;
 mod runner;
 
 // Global static instance of the Discord client
 static DISCORD_CLIENT: OnceCell<Mutex<Option<rpc::Client>>> = OnceCell::new();
+// Global list of spawned managed process IDs for parallel quest running
+static MANAGED_PIDS: OnceCell<Mutex<Vec<u32>>> = OnceCell::new();
 
 fn get_discord_client() -> &'static Mutex<Option<rpc::Client>> {
     DISCORD_CLIENT.get_or_init(|| Mutex::new(None))
+}
+
+fn get_managed_pids() -> &'static Mutex<Vec<u32>> {
+    MANAGED_PIDS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn record_managed_pid(pid: u32) {
+    if let Ok(mut pids) = get_managed_pids().lock() {
+        if !pids.contains(&pid) {
+            pids.push(pid);
+        }
+    }
+}
+
+fn remove_managed_pid(pid: u32) {
+    if let Ok(mut pids) = get_managed_pids().lock() {
+        pids.retain(|&p| p != pid);
+    }
+}
+
+fn kill_windows_pid(pid: u32) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let output = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to execute taskkill for PID {}: {}", pid, e))?;
+
+        if output.status.success() || output.status.code() == Some(128) {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let lower = stderr.to_lowercase();
+            if lower.contains("not found") || lower.contains("no running instance") {
+                Ok(())
+            } else {
+                Err(format!("Failed to stop PID {}: {}", pid, stderr.trim()))
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let output = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .output()
+            .map_err(|e| format!("Failed to kill PID {}: {}", pid, e))?;
+
+        if output.status.success() {
+            Ok(())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn cleanup_all_managed_pids() -> usize {
+    let pids: Vec<u32> = match get_managed_pids().lock() {
+        Ok(mut guard) => guard.drain(..).collect(),
+        Err(_) => return 0,
+    };
+
+    let mut stopped = 0usize;
+    for pid in pids {
+        if kill_windows_pid(pid).is_ok() {
+            stopped += 1;
+        }
+    }
+    stopped
 }
 
 fn runner_resource_name() -> &'static str {
@@ -40,20 +117,75 @@ fn bundle_binary_name(app_name: &str) -> String {
         .to_string()
 }
 
-fn game_folder_path(exe_dir: &Path, path: &str, app_id: i64) -> PathBuf {
+fn game_folder_path_str(exe_dir: &Path, path: &str, app_id: &str) -> PathBuf {
     let normalized_path = Path::new(path).to_string_lossy().to_string();
 
-    exe_dir
-        .join("games")
-        .join(app_id.to_string())
-        .join(normalized_path)
+    exe_dir.join("games").join(app_id).join(normalized_path)
+}
+
+fn game_folder_path(exe_dir: &Path, path: &str, app_id: i64) -> PathBuf {
+    game_folder_path_str(exe_dir, path, &app_id.to_string())
 }
 
 fn resolve_runner_template(handle: &AppHandle) -> Result<PathBuf, String> {
-    handle
+    let mut candidates = Vec::new();
+
+    if let Ok(resolved) = handle
         .path()
         .resolve(runner_resource_name(), BaseDirectory::Resource)
-        .map_err(|e| format!("Failed to resolve runner template: {}", e))
+    {
+        candidates.push(resolved);
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Ok(resolved) = handle
+        .path()
+        .resolve("resources/src-win.exe", BaseDirectory::Resource)
+    {
+        candidates.push(resolved);
+    }
+
+    if let Ok(exe_path) = env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            #[cfg(target_os = "windows")]
+            {
+                candidates.push(exe_dir.join("resources").join("src-win.exe"));
+                candidates.push(exe_dir.join("data").join("src-win.exe"));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                candidates.push(exe_dir.join("resources").join("src-linux"));
+                candidates.push(exe_dir.join("data").join("src-linux"));
+            }
+            #[cfg(target_os = "macos")]
+            {
+                candidates.push(exe_dir.join("resources").join("src-darwin"));
+                candidates.push(exe_dir.join("data").join("src-darwin"));
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        #[cfg(target_os = "windows")]
+        candidates.push(manifest_dir.join("resources").join("src-win.exe"));
+        #[cfg(target_os = "linux")]
+        candidates.push(manifest_dir.join("resources").join("src-linux"));
+        #[cfg(target_os = "macos")]
+        candidates.push(manifest_dir.join("resources").join("src-darwin"));
+    }
+
+    for candidate in &candidates {
+        if candidate.exists() {
+            return Ok(candidate.clone());
+        }
+    }
+
+    Err(format!(
+        "Failed to resolve runner template. Checked: {:?}",
+        candidates
+    ))
 }
 
 fn make_macos_app_bundle(
@@ -424,32 +556,204 @@ fn connect_to_discord_rpc_3(handle: AppHandle, activity_json: String, action: St
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn fetch_gamelist_gh_mirror() -> tauri::ipc::Response {
-    let res = tauri_plugin_http::reqwest::get("https://markterence.github.io/discord-quest-completer/detectable.json").await;
-    tauri::ipc::Response::new(res.unwrap().text().await.unwrap())
+async fn create_fake_game_by_id(
+    handle: tauri::AppHandle,
+    app_id: String,
+    path: String,
+    executable_name: String,
+    display_name: Option<String>,
+) -> Result<String, String> {
+    let exe_path: std::path::PathBuf = env::current_exe().unwrap_or_default();
+    let exe_dir = exe_path.parent().unwrap_or_else(|| Path::new(""));
+    let game_folder = game_folder_path_str(exe_dir, &path, &app_id);
+
+    fs::create_dir_all(&game_folder)
+        .map_err(|e| format!("Failed to create game folder: {}", e))?;
+
+    let resource_path = resolve_runner_template(&handle)?;
+
+    if is_app_bundle(&executable_name) {
+        let app_bundle_path = game_folder.join(&executable_name);
+        let bundle_display_name = display_name
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| bundle_binary_name(&executable_name));
+        let target_executable_path = make_macos_app_bundle(
+            &app_bundle_path,
+            &executable_name,
+            &bundle_display_name,
+            &resource_path,
+        )?;
+        return Ok(format!(
+            "Dummy app bundle created at: {:?}",
+            target_executable_path
+        ));
+    }
+
+    let target_executable_path = game_folder.join(&executable_name);
+    if target_executable_path.exists() {
+        if let Ok(meta) = fs::metadata(&target_executable_path) {
+            if meta.len() > 0 {
+                return Ok(format!(
+                    "Dummy executable already exists at: {:?}",
+                    target_executable_path
+                ));
+            }
+        }
+    }
+
+    match fs::copy(&resource_path, &target_executable_path) {
+        Ok(_) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&target_executable_path)
+                    .map_err(|e| format!("Failed to get file metadata: {}", e))?
+                    .permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&target_executable_path, perms)
+                    .map_err(|e| format!("Failed to set executable permissions: {}", e))?;
+            }
+            Ok(format!(
+                "Dummy executable copied to: {:?}",
+                target_executable_path
+            ))
+        }
+        Err(e) => Err(format!("Failed to copy dummy executable: {}", e)),
+    }
 }
 
 #[tauri::command(rename_all = "snake_case")]
-async fn fetch_gamelist_from_discord() -> tauri::ipc::Response {
-    let res = tauri_plugin_http::reqwest::get("https://discord.com/api/applications/detectable").await;
-    tauri::ipc::Response::new(res.unwrap().text().await.unwrap())
+async fn run_background_process_by_id(
+    app_id: String,
+    name: String,
+    path: String,
+    executable_name: String,
+) -> Result<u32, String> {
+    let exe_path = env::current_exe().unwrap_or_default();
+    let exe_dir = exe_path.parent().unwrap_or_else(|| Path::new(""));
+    let game_folder = game_folder_path_str(exe_dir, &path, &app_id);
+
+    if is_app_bundle(&executable_name) {
+        #[cfg(target_os = "macos")]
+        {
+            let bundle_path = game_folder.join(&executable_name);
+            launch_macos_app_bundle(&bundle_path, &name)?;
+            return Ok(0);
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = name;
+            return Err("App bundle launches are only supported on macOS".to_string());
+        }
+    }
+
+    let executable_path = launch_executable_path(&game_folder, &executable_name);
+    let mut cmd = std::process::Command::new(&executable_path);
+    cmd.args(["--title", &name]).current_dir(game_folder);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start process {:?}: {}", executable_path, e))?;
+    let pid = child.id();
+    record_managed_pid(pid);
+    Ok(pid)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn stop_process_by_pid(pid: u32, exec_name: Option<String>) -> Result<(), String> {
+    if pid > 0 {
+        let res = kill_windows_pid(pid);
+        remove_managed_pid(pid);
+        return res;
+    }
+
+    if let Some(name) = exec_name {
+        return stop_process(name).await;
+    }
+
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn stop_all_managed_processes() -> Result<usize, String> {
+    Ok(cleanup_all_managed_pids())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn fetch_gamelist_gh_mirror() -> Result<tauri::ipc::Response, String> {
+    let res = tauri_plugin_http::reqwest::get(
+        "https://markterence.github.io/discord-quest-completer/detectable.json",
+    )
+    .await
+    .map_err(|e| format!("Failed to fetch GitHub mirror: {}", e))?;
+
+    let status = res.status();
+    let text = res
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read GitHub mirror response: {}", e))?;
+
+    if !status.is_success() {
+        return Err(format!("GitHub mirror returned HTTP {}", status));
+    }
+
+    Ok(tauri::ipc::Response::new(text))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn fetch_gamelist_from_discord() -> Result<tauri::ipc::Response, String> {
+    let res = tauri_plugin_http::reqwest::get("https://discord.com/api/applications/detectable")
+        .await
+        .map_err(|e| format!("Failed to fetch Discord game list: {}", e))?;
+
+    let status = res.status();
+    let text = res
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read Discord game list response: {}", e))?;
+
+    if !status.is_success() {
+        return Err(format!("Discord API returned HTTP {}", status));
+    }
+
+    Ok(tauri::ipc::Response::new(text))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             greet,
             create_fake_game,
+            create_fake_game_by_id,
             stop_process,
+            stop_process_by_pid,
+            stop_all_managed_processes,
             connect_to_discord_rpc_3,
             run_background_process,
+            run_background_process_by_id,
             fetch_gamelist_gh_mirror,
-            fetch_gamelist_from_discord
+            fetch_gamelist_from_discord,
+            discord_quests::fetch_discord_quests,
+            discord_quests::enroll_discord_quest,
+            notifications::send_windows_notification
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|_app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            cleanup_all_managed_pids();
+        }
+    });
 }
